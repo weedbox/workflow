@@ -166,6 +166,147 @@ func TestService_MultiSignAllPersisted(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// RevokeApprove correctness against the persisted log table: a reviewer takes
+// back a pending ALL-stage approval, and the netted count is replayed from real
+// rows (not an in-memory slice) so the stage only advances once the quorum
+// genuinely stands.
+// ---------------------------------------------------------------------------
+func TestService_RevokeApprovePersisted(t *testing.T) {
+	ctx := context.Background()
+	store := newInMemoryStore(t)
+	svc := workflow.NewService(store, nil)
+
+	tpl := workflow.WorkflowTemplate{
+		ID:         "wf-revoke",
+		ReturnMode: workflow.ReturnModeDirect,
+		Stages: []workflow.WorkflowStage{
+			{StageIndex: 1, ReviewType: workflow.ReviewTypeAll, ApproverIDs: []string{"A", "B", "C"}},
+			{StageIndex: 2, ReviewType: workflow.ReviewTypeSingle, ApproverIDs: []string{"D"}},
+		},
+	}
+	app := workflow.Application{ID: "app-revoke", WorkflowID: tpl.ID, OwnerID: "owner"}
+	seed(t, svc, tpl, app)
+
+	if _, _, err := svc.Submit(ctx, app.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Approve(ctx, app.ID, "A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Approve(ctx, app.ID, "B"); err != nil {
+		t.Fatal(err)
+	}
+
+	// B reconsiders and revokes; the case must stay at stage 1.
+	if _, _, err := svc.RevokeApprove(ctx, app.ID, "B", "誤按"); err != nil {
+		t.Fatalf("RevokeApprove B: %v", err)
+	}
+	got, _ := svc.GetApplication(ctx, app.ID)
+	if got.Status != workflow.StatusInReview || got.CurrentStageIndex != 1 {
+		t.Fatalf("after B revoke: want In_Review@1, got %s@%d", got.Status, got.CurrentStageIndex)
+	}
+
+	// A second revoke by B is rejected — nothing live remains in the round.
+	if _, _, err := svc.RevokeApprove(ctx, app.ID, "B", "x"); err != workflow.ErrNothingToRevoke {
+		t.Fatalf("double revoke: want ErrNothingToRevoke, got %v", err)
+	}
+
+	// C approves: net standing is {A, C} = 2 of 3 → still stage 1.
+	if _, _, err := svc.Approve(ctx, app.ID, "C"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = svc.GetApplication(ctx, app.ID)
+	if got.CurrentStageIndex != 1 {
+		t.Fatalf("after C with B revoked: want stage 1, got %d", got.CurrentStageIndex)
+	}
+
+	// B re-approves: all three now stand → advance to stage 2.
+	if _, _, err := svc.Approve(ctx, app.ID, "B"); err != nil {
+		t.Fatalf("B re-approve: %v", err)
+	}
+	got, _ = svc.GetApplication(ctx, app.ID)
+	if got.CurrentStageIndex != 2 {
+		t.Fatalf("after B re-approve: want stage 2, got %d", got.CurrentStageIndex)
+	}
+
+	// Persisted trail: SUBMIT, APPROVE(A), APPROVE(B), REVOKE_APPROVE(B), APPROVE(C), APPROVE(B).
+	logs, _ := svc.ListLogs(ctx, app.ID)
+	if len(logs) != 6 {
+		t.Fatalf("want 6 logs, got %d (%+v)", len(logs), logs)
+	}
+	if logs[3].Action != workflow.ActionRevokeApprove || logs[3].OperatorID != "B" {
+		t.Fatalf("log[3] should be REVOKE_APPROVE by B, got %+v", logs[3])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Withdraw pulls an in-review case back to Draft; a fresh Submit opens a new
+// round so the pre-withdraw approval (replayed from the log table) does not
+// auto-advance the resubmission.
+// ---------------------------------------------------------------------------
+func TestService_WithdrawResetsRound(t *testing.T) {
+	ctx := context.Background()
+	store := newInMemoryStore(t)
+	svc := workflow.NewService(store, nil)
+
+	tpl := workflow.WorkflowTemplate{
+		ID:         "wf-withdraw",
+		ReturnMode: workflow.ReturnModeDirect,
+		Stages: []workflow.WorkflowStage{
+			{StageIndex: 1, ReviewType: workflow.ReviewTypeSingle, ApproverIDs: []string{"U1"}},
+			{StageIndex: 2, ReviewType: workflow.ReviewTypeSingle, ApproverIDs: []string{"U2"}},
+		},
+	}
+	app := workflow.Application{ID: "app-withdraw", WorkflowID: tpl.ID, OwnerID: "owner"}
+	seed(t, svc, tpl, app)
+
+	if _, _, err := svc.Submit(ctx, app.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Approve(ctx, app.ID, "U1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := svc.Withdraw(ctx, app.ID, "先收回"); err != nil {
+		t.Fatalf("Withdraw: %v", err)
+	}
+	got, _ := svc.GetApplication(ctx, app.ID)
+	if got.Status != workflow.StatusDraft || got.CurrentStageIndex != 0 {
+		t.Fatalf("after withdraw: want Draft@0, got %s@%d", got.Status, got.CurrentStageIndex)
+	}
+
+	// Withdraw outside In_Review is rejected; the failed tx writes nothing.
+	if _, _, err := svc.Withdraw(ctx, app.ID, ""); err != workflow.ErrInvalidStatus {
+		t.Fatalf("withdraw on Draft: want ErrInvalidStatus, got %v", err)
+	}
+
+	// Re-submit: the stale U1 approval from the old round must not advance us.
+	if _, _, err := svc.Submit(ctx, app.ID); err != nil {
+		t.Fatalf("re-Submit: %v", err)
+	}
+	got, _ = svc.GetApplication(ctx, app.ID)
+	if got.CurrentStageIndex != 1 {
+		t.Fatalf("re-submit must restart at stage 1, got %d", got.CurrentStageIndex)
+	}
+	if _, _, err := svc.Approve(ctx, app.ID, "U1"); err != nil {
+		t.Fatalf("U1 re-approve in fresh round: %v", err)
+	}
+	got, _ = svc.GetApplication(ctx, app.ID)
+	if got.CurrentStageIndex != 2 {
+		t.Fatalf("after fresh U1 approve: want stage 2, got %d", got.CurrentStageIndex)
+	}
+
+	// Persisted trail: SUBMIT, APPROVE(U1), WITHDRAW, SUBMIT, APPROVE(U1).
+	logs, _ := svc.ListLogs(ctx, app.ID)
+	if len(logs) != 5 {
+		t.Fatalf("want 5 logs, got %d (%+v)", len(logs), logs)
+	}
+	if logs[2].Action != workflow.ActionWithdraw {
+		t.Fatalf("log[2] should be WITHDRAW, got %+v", logs[2])
+	}
+}
+
+// ---------------------------------------------------------------------------
 // STRICT mode round reset: stale stage-1 approval before a return must not
 // auto-advance after resubmission.
 // ---------------------------------------------------------------------------

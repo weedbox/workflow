@@ -605,6 +605,227 @@ func TestResetToFirstSubmit(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Withdraw: the owner pulls a still-in-review case back to Draft.
+// ---------------------------------------------------------------------------
+func TestWithdraw_OwnerPullsBackInReviewAndStaleApprovalsDie(t *testing.T) {
+	e := newTestEngine()
+	tpl := WorkflowTemplate{
+		ID:         "wf-withdraw",
+		ReturnMode: ReturnModeDirect,
+		Stages: []WorkflowStage{
+			{StageIndex: 1, ReviewType: ReviewTypeSingle, ApproverIDs: []string{"U1"}},
+			{StageIndex: 2, ReviewType: ReviewTypeSingle, ApproverIDs: []string{"U2"}},
+		},
+	}
+	app := Application{ID: "w1", WorkflowID: tpl.ID, OwnerID: "owner", Status: StatusDraft}
+	logs := []ReviewLog{}
+	var l ReviewLog
+
+	app, l = mustSubmit(t, e, app, tpl)
+	logs = append(logs, l)
+	app, l = mustApprove(t, e, app, tpl, "U1", logs)
+	logs = append(logs, l)
+	if app.CurrentStageIndex != 2 {
+		t.Fatalf("setup: want stage 2, got %d", app.CurrentStageIndex)
+	}
+
+	// Owner can withdraw while In_Review; a non-owner cannot.
+	if e.CanWithdraw(app, "U2") {
+		t.Fatal("reviewer must not be able to withdraw")
+	}
+	if !e.CanWithdraw(app, "owner") {
+		t.Fatal("owner should be able to withdraw an in-review case")
+	}
+
+	app, l, err := e.Withdraw(app, tpl, "打錯了先收回")
+	if err != nil {
+		t.Fatalf("Withdraw failed: %v", err)
+	}
+	logs = append(logs, l)
+	if app.Status != StatusDraft {
+		t.Fatalf("want Draft after withdraw, got %s", app.Status)
+	}
+	if app.CurrentStageIndex != 0 || app.ReturnStageIndex != 0 {
+		t.Fatalf("stage pointers must be cleared, got cur=%d ret=%d", app.CurrentStageIndex, app.ReturnStageIndex)
+	}
+	if l.Action != ActionWithdraw || l.StageIndex != 2 || l.OperatorID != "owner" {
+		t.Fatalf("unexpected withdraw log: %+v", l)
+	}
+
+	// Owner regains edit rights and may submit again.
+	if !e.CanEditForm(app, "owner") {
+		t.Fatal("owner should edit a withdrawn (Draft) case")
+	}
+	app, l = mustSubmit(t, e, app, tpl)
+	logs = append(logs, l)
+	if app.CurrentStageIndex != 1 {
+		t.Fatalf("re-submit must restart at stage 1, got %d", app.CurrentStageIndex)
+	}
+	// The pre-withdraw U1 approval belongs to the old round and must not
+	// auto-advance the fresh submission.
+	if !e.CanReview(app, tpl, "U1") {
+		t.Fatal("U1 should review stage 1 again in the fresh round")
+	}
+}
+
+func TestWithdraw_RejectedOutsideInReview(t *testing.T) {
+	e := newTestEngine()
+	tpl := WorkflowTemplate{
+		ID:         "wf-withdraw-bad",
+		ReturnMode: ReturnModeDirect,
+		Stages:     []WorkflowStage{{StageIndex: 1, ReviewType: ReviewTypeSingle, ApproverIDs: []string{"U1"}}},
+	}
+	for _, status := range []string{StatusDraft, StatusReturned, StatusApproved, StatusRejectedClosed} {
+		app := Application{ID: "x", WorkflowID: tpl.ID, OwnerID: "owner", Status: status}
+		if e.CanWithdraw(app, "owner") {
+			t.Errorf("CanWithdraw must be false in %s", status)
+		}
+		if _, _, err := e.Withdraw(app, tpl, ""); err != ErrInvalidStatus {
+			t.Errorf("Withdraw in %s: want ErrInvalidStatus, got %v", status, err)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// RevokeApprove: a multi-sign reviewer takes back their own approval before
+// the stage's quorum is met.
+// ---------------------------------------------------------------------------
+func TestRevokeApprove_AllStageUncommittedCanBeTakenBack(t *testing.T) {
+	e := newTestEngine()
+	tpl := WorkflowTemplate{
+		ID:         "wf-revoke",
+		ReturnMode: ReturnModeDirect,
+		Stages: []WorkflowStage{
+			{StageIndex: 1, ReviewType: ReviewTypeAll, ApproverIDs: []string{"A", "B", "C"}},
+			{StageIndex: 2, ReviewType: ReviewTypeSingle, ApproverIDs: []string{"D"}},
+		},
+	}
+	app := Application{ID: "r1", WorkflowID: tpl.ID, OwnerID: "owner", Status: StatusDraft}
+	logs := []ReviewLog{}
+	var l ReviewLog
+
+	app, l = mustSubmit(t, e, app, tpl)
+	logs = append(logs, l)
+	app, l = mustApprove(t, e, app, tpl, "A", logs)
+	logs = append(logs, l)
+	app, l = mustApprove(t, e, app, tpl, "B", logs)
+	logs = append(logs, l)
+	if app.CurrentStageIndex != 1 {
+		t.Fatalf("setup: want still stage 1, got %d", app.CurrentStageIndex)
+	}
+
+	// B reconsiders and revokes — quorum is not yet met so it is allowed.
+	if !e.CanRevokeApprove(app, tpl, "B", logs) {
+		t.Fatal("B holds a pending approval and should be able to revoke it")
+	}
+	app, l, err := e.RevokeApprove(app, tpl, "B", "誤按", logs)
+	if err != nil {
+		t.Fatalf("RevokeApprove failed: %v", err)
+	}
+	logs = append(logs, l)
+	if app.Status != StatusInReview || app.CurrentStageIndex != 1 {
+		t.Fatalf("revoke must not move the case, got %s @ %d", app.Status, app.CurrentStageIndex)
+	}
+
+	// Revoking again is a no-op error: nothing is live anymore.
+	if e.CanRevokeApprove(app, tpl, "B", logs) {
+		t.Fatal("B has nothing live to revoke after revoking")
+	}
+	if _, _, err := e.RevokeApprove(app, tpl, "B", "x", logs); err != ErrNothingToRevoke {
+		t.Fatalf("double revoke: want ErrNothingToRevoke, got %v", err)
+	}
+
+	// With B retracted, C's approval alone is NOT enough (A + C = 2 of 3).
+	app, l = mustApprove(t, e, app, tpl, "C", logs)
+	logs = append(logs, l)
+	if app.CurrentStageIndex != 1 {
+		t.Fatalf("after C with B revoked: want still stage 1, got %d", app.CurrentStageIndex)
+	}
+	// B re-approves; now all three stand and the stage advances.
+	app, l = mustApprove(t, e, app, tpl, "B", logs)
+	logs = append(logs, l)
+	if app.CurrentStageIndex != 2 {
+		t.Fatalf("after B re-approves: want stage 2, got %d", app.CurrentStageIndex)
+	}
+}
+
+func TestRevokeApprove_RejectedAfterQuorumAdvances(t *testing.T) {
+	e := newTestEngine()
+	tpl := WorkflowTemplate{
+		ID:         "wf-revoke-late",
+		ReturnMode: ReturnModeDirect,
+		Stages: []WorkflowStage{
+			{StageIndex: 1, ReviewType: ReviewTypeAll, ApproverIDs: []string{"A", "B"}},
+			{StageIndex: 2, ReviewType: ReviewTypeSingle, ApproverIDs: []string{"C"}},
+		},
+	}
+	app := Application{ID: "r2", WorkflowID: tpl.ID, OwnerID: "owner", Status: StatusDraft}
+	logs := []ReviewLog{}
+	var l ReviewLog
+
+	app, l = mustSubmit(t, e, app, tpl)
+	logs = append(logs, l)
+	app, l = mustApprove(t, e, app, tpl, "A", logs)
+	logs = append(logs, l)
+	app, l = mustApprove(t, e, app, tpl, "B", logs)
+	logs = append(logs, l)
+	if app.CurrentStageIndex != 2 {
+		t.Fatalf("setup: quorum met, want stage 2, got %d", app.CurrentStageIndex)
+	}
+
+	// A's approval already pushed the stage forward — too late to take it back.
+	if e.CanRevokeApprove(app, tpl, "A", logs) {
+		t.Fatal("A must not revoke after the stage has advanced")
+	}
+	if _, _, err := e.RevokeApprove(app, tpl, "A", "想反悔", logs); err != ErrNoPermission {
+		t.Fatalf("revoke after advance: want ErrNoPermission, got %v", err)
+	}
+}
+
+func TestRevokeApprove_NotAllowedForSingleStage(t *testing.T) {
+	e := newTestEngine()
+	tpl := WorkflowTemplate{
+		ID:         "wf-revoke-single",
+		ReturnMode: ReturnModeDirect,
+		Stages:     []WorkflowStage{{StageIndex: 1, ReviewType: ReviewTypeSingle, ApproverIDs: []string{"U1"}}},
+	}
+	app := Application{ID: "r3", WorkflowID: tpl.ID, OwnerID: "owner", Status: StatusDraft}
+	logs := []ReviewLog{}
+	app, l := mustSubmit(t, e, app, tpl)
+	logs = append(logs, l)
+
+	// U1 is a valid current-stage reviewer but a SINGLE stage offers no
+	// pending-approval window, so revocation is structurally disallowed.
+	if e.CanRevokeApprove(app, tpl, "U1", logs) {
+		t.Fatal("SINGLE stage must never permit revoke")
+	}
+	if _, _, err := e.RevokeApprove(app, tpl, "U1", "", logs); err != ErrRevokeNotAllowed {
+		t.Fatalf("revoke on SINGLE stage: want ErrRevokeNotAllowed, got %v", err)
+	}
+}
+
+func TestRevokeApprove_NothingToRevokeWithoutPriorApproval(t *testing.T) {
+	e := newTestEngine()
+	tpl := WorkflowTemplate{
+		ID:         "wf-revoke-none",
+		ReturnMode: ReturnModeDirect,
+		Stages:     []WorkflowStage{{StageIndex: 1, ReviewType: ReviewTypeAll, ApproverIDs: []string{"A", "B"}}},
+	}
+	app := Application{ID: "r4", WorkflowID: tpl.ID, OwnerID: "owner", Status: StatusDraft}
+	logs := []ReviewLog{}
+	app, l := mustSubmit(t, e, app, tpl)
+	logs = append(logs, l)
+
+	// A never approved, so there is nothing to take back.
+	if e.CanRevokeApprove(app, tpl, "A", logs) {
+		t.Fatal("A never approved; revoke must be unavailable")
+	}
+	if _, _, err := e.RevokeApprove(app, tpl, "A", "", logs); err != ErrNothingToRevoke {
+		t.Fatalf("want ErrNothingToRevoke, got %v", err)
+	}
+}
+
 func TestCanEditForm_OnlyOwnerInDraftOrReturned(t *testing.T) {
 	e := newTestEngine()
 	tpl := WorkflowTemplate{

@@ -18,6 +18,8 @@ var (
 	ErrAlreadyApproved  = errors.New("workflow: operator has already approved in current round")
 	ErrInvalidTemplate  = errors.New("workflow: invalid template configuration")
 	ErrStaleReturnStage = errors.New("workflow: stored return-stage index is out of range for the current template")
+	ErrRevokeNotAllowed = errors.New("workflow: approval cannot be revoked for this stage type")
+	ErrNothingToRevoke  = errors.New("workflow: operator has no live approval to revoke in the current round")
 )
 
 // ApproverResolver returns the user IDs allowed to approve a stage for a
@@ -178,6 +180,36 @@ func (e *WorkflowEngine) CanResubmit(app Application, userID string) bool {
 	return app.Status == StatusReturned
 }
 
+// CanWithdraw reports whether userID may pull the application back to Draft.
+// Only the owner, and only while the case is still In_Review, may withdraw —
+// once a case is Returned it is already in the owner's hands, and terminal
+// states cannot be reopened.
+func (e *WorkflowEngine) CanWithdraw(app Application, userID string) bool {
+	if userID != app.OwnerID {
+		return false
+	}
+	return app.Status == StatusInReview
+}
+
+// CanRevokeApprove reports whether operatorID may cancel their own approval at
+// the current stage. Revocation is only meaningful for an ALL (multi-sign)
+// stage that has NOT yet collected enough approvals to advance: once the stage
+// advances, the operator is no longer the current-stage reviewer and CanReview
+// already returns false. SINGLE stages advance on the first approval, so there
+// is never a pending approval to take back.
+func (e *WorkflowEngine) CanRevokeApprove(app Application, template WorkflowTemplate, operatorID string, logs []ReviewLog) bool {
+	if app.WorkflowID != template.ID {
+		return false
+	}
+	if !e.CanReview(app, template, operatorID) {
+		return false
+	}
+	if template.Stages[app.CurrentStageIndex-1].ReviewType != ReviewTypeAll {
+		return false
+	}
+	return hasUserApprovedInCurrentRound(logs, app.CurrentStageIndex, operatorID)
+}
+
 // ----- State transitions -----
 
 // Submit transitions a Draft application into In_Review at stage 1.
@@ -204,6 +236,40 @@ func (e *WorkflowEngine) Submit(app Application, template WorkflowTemplate) (App
 		Action:        ActionSubmit,
 		CreatedAt:     e.Clock(),
 	}
+	return app, log, nil
+}
+
+// Withdraw lets the owner pull a still-in-review application back to Draft so
+// it can be edited and submitted again (or abandoned). The originating stage is
+// recorded on the WITHDRAW log for audit; the application's stage pointers are
+// cleared. Any approvals collected so far are left in the log but become
+// inert: the next Submit appends a fresh SUBMIT entry, which starts a new round
+// and excludes them from the count.
+//
+// Caller identity is trusted, mirroring Submit/Resubmit: the engine only
+// enforces that the case is In_Review and stamps the log with app.OwnerID.
+// Use CanWithdraw to gate the action on owner identity in the layer above.
+func (e *WorkflowEngine) Withdraw(app Application, template WorkflowTemplate, comment string) (Application, ReviewLog, error) {
+	if app.WorkflowID != template.ID {
+		return app, ReviewLog{}, ErrTemplateMismatch
+	}
+	if app.Status != StatusInReview {
+		return app, ReviewLog{}, ErrInvalidStatus
+	}
+
+	log := ReviewLog{
+		ID:            e.IDGenerator(),
+		ApplicationID: app.ID,
+		StageIndex:    app.CurrentStageIndex,
+		OperatorID:    app.OwnerID,
+		Action:        ActionWithdraw,
+		Comment:       comment,
+		CreatedAt:     e.Clock(),
+	}
+
+	app.Status = StatusDraft
+	app.CurrentStageIndex = 0
+	app.ReturnStageIndex = 0
 	return app, log, nil
 }
 
@@ -259,6 +325,50 @@ func (e *WorkflowEngine) Approve(app Application, template WorkflowTemplate, ope
 			app.CurrentStageIndex = len(template.Stages)
 		}
 	}
+	return app, log, nil
+}
+
+// RevokeApprove cancels the operator's own approval at the current stage,
+// appending a REVOKE_APPROVE log that nets out their earlier APPROVE for the
+// round. The application state is unchanged — the stage has not advanced, so
+// only the running approval count drops by one and the operator is free to
+// approve again later.
+//
+// It is intentionally limited: a reviewer can only take back an approval that
+// has NOT yet pushed the stage forward. That window exists only for ALL
+// (multi-sign) stages with an outstanding quorum — see CanRevokeApprove.
+//   - SINGLE stages advance immediately, so there is nothing pending to revoke
+//     (returns ErrRevokeNotAllowed).
+//   - Once an ALL stage collects its last approval it advances, after which the
+//     operator fails CanReview (returns ErrNoPermission).
+func (e *WorkflowEngine) RevokeApprove(app Application, template WorkflowTemplate, operatorID string, comment string, logs []ReviewLog) (Application, ReviewLog, error) {
+	if app.WorkflowID != template.ID {
+		return app, ReviewLog{}, ErrTemplateMismatch
+	}
+	if !e.CanReview(app, template, operatorID) {
+		return app, ReviewLog{}, ErrNoPermission
+	}
+
+	currentStage := app.CurrentStageIndex
+	stage := template.Stages[currentStage-1]
+	if stage.ReviewType != ReviewTypeAll {
+		return app, ReviewLog{}, ErrRevokeNotAllowed
+	}
+	if !hasUserApprovedInCurrentRound(logs, currentStage, operatorID) {
+		return app, ReviewLog{}, ErrNothingToRevoke
+	}
+
+	log := ReviewLog{
+		ID:            e.IDGenerator(),
+		ApplicationID: app.ID,
+		StageIndex:    currentStage,
+		OperatorID:    operatorID,
+		Action:        ActionRevokeApprove,
+		Comment:       comment,
+		CreatedAt:     e.Clock(),
+	}
+	// State is deliberately untouched: an ALL stage with an outstanding quorum
+	// stays at the same stage in In_Review; only the netted approval count moves.
 	return app, log, nil
 }
 
@@ -458,25 +568,41 @@ func latestSubmitIndex(logs []ReviewLog) int {
 	return idx
 }
 
-func hasUserApprovedInCurrentRound(logs []ReviewLog, stage int, userID string) bool {
+// netRoundApprovers returns the set of operators who currently hold a live
+// approval for stage within the latest round. Each operator's standing is
+// decided by their LAST APPROVE / REVOKE_APPROVE entry: a later REVOKE_APPROVE
+// cancels an earlier APPROVE, and a subsequent APPROVE reinstates it. With no
+// revocations in play this reduces to "everyone who approved", preserving the
+// original counting behaviour.
+func netRoundApprovers(logs []ReviewLog, stage int) map[string]struct{} {
 	start := latestSubmitIndex(logs) + 1
+	standing := make(map[string]bool)
 	for i := start; i < len(logs); i++ {
 		l := logs[i]
-		if l.Action == ActionApprove && l.StageIndex == stage && l.OperatorID == userID {
-			return true
+		if l.StageIndex != stage {
+			continue
+		}
+		switch l.Action {
+		case ActionApprove:
+			standing[l.OperatorID] = true
+		case ActionRevokeApprove:
+			standing[l.OperatorID] = false
 		}
 	}
-	return false
+	approvers := make(map[string]struct{}, len(standing))
+	for op, live := range standing {
+		if live {
+			approvers[op] = struct{}{}
+		}
+	}
+	return approvers
+}
+
+func hasUserApprovedInCurrentRound(logs []ReviewLog, stage int, userID string) bool {
+	_, ok := netRoundApprovers(logs, stage)[userID]
+	return ok
 }
 
 func countCurrentRoundApprovers(logs []ReviewLog, stage int) int {
-	start := latestSubmitIndex(logs) + 1
-	seen := make(map[string]struct{})
-	for i := start; i < len(logs); i++ {
-		l := logs[i]
-		if l.Action == ActionApprove && l.StageIndex == stage {
-			seen[l.OperatorID] = struct{}{}
-		}
-	}
-	return len(seen)
+	return len(netRoundApprovers(logs, stage))
 }

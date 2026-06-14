@@ -29,6 +29,12 @@ const (
 	ActionApprove     = "APPROVE"
 	ActionReturn      = "RETURN"
 	ActionRejectClose = "REJECT_CLOSE"
+	// ActionWithdraw is recorded when the owner pulls a still-in-review
+	// application back to Draft.
+	ActionWithdraw = "WITHDRAW"
+	// ActionRevokeApprove is recorded when a reviewer cancels their own,
+	// not-yet-decisive approval within the current round.
+	ActionRevokeApprove = "REVOKE_APPROVE"
 )
 
 // WorkflowTemplate defines the static configuration of a workflow.

@@ -93,6 +93,23 @@ func (s *Service) Return(ctx context.Context, applicationID, operatorID, comment
 	})
 }
 
+// Withdraw pulls a still-in-review application back to Draft on the owner's
+// behalf. Like Submit/Resubmit it trusts the caller to have verified that the
+// requester is the owner; gate with Engine.CanWithdraw upstream if needed.
+func (s *Service) Withdraw(ctx context.Context, applicationID, comment string) (Application, ReviewLog, error) {
+	return s.runTx(ctx, applicationID, func(st Store, app Application, tpl WorkflowTemplate, _ []ReviewLog) (Application, ReviewLog, error) {
+		return s.Engine.Withdraw(app, tpl, comment)
+	})
+}
+
+// RevokeApprove cancels operatorID's own pending approval at the current stage.
+// Only valid for an ALL stage whose quorum is still outstanding.
+func (s *Service) RevokeApprove(ctx context.Context, applicationID, operatorID, comment string) (Application, ReviewLog, error) {
+	return s.runTx(ctx, applicationID, func(st Store, app Application, tpl WorkflowTemplate, logs []ReviewLog) (Application, ReviewLog, error) {
+		return s.Engine.RevokeApprove(app, tpl, operatorID, comment, logs)
+	})
+}
+
 // Resubmit puts a Returned application back into the review queue.
 func (s *Service) Resubmit(ctx context.Context, applicationID string) (Application, ReviewLog, error) {
 	return s.runTx(ctx, applicationID, func(st Store, app Application, tpl WorkflowTemplate, _ []ReviewLog) (Application, ReviewLog, error) {

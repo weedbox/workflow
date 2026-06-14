@@ -122,12 +122,31 @@ svc.Approve(ctx, applicationID, operatorID)          // advances stage; terminal
 svc.Return(ctx, applicationID, operatorID, comment)  // In_Review -> Returned (comment required)
 svc.Resubmit(ctx, applicationID)                     // Returned  -> In_Review (per ReturnMode)
 svc.RejectClose(ctx, applicationID, op, comment)     // -> Rejected_Closed (comment required)
+svc.Withdraw(ctx, applicationID, comment)            // In_Review -> Draft (owner pulls the case back)
+svc.RevokeApprove(ctx, applicationID, op, comment)   // ALL stage: take back your own pending approval
 ```
 
 Every call returns the updated `Application`, the appended `ReviewLog`, and an
 error. Common engine errors: `ErrInvalidStatus`, `ErrNoPermission`,
 `ErrCommentRequired`, `ErrAlreadyApproved`, `ErrInvalidTemplate`,
-`ErrTemplateMismatch`, `ErrTemplateEmpty`, `ErrStaleReturnStage`.
+`ErrTemplateMismatch`, `ErrTemplateEmpty`, `ErrStaleReturnStage`,
+`ErrRevokeNotAllowed`, `ErrNothingToRevoke`.
+
+### Taking decisions back
+
+Two transitions let participants undo their own action without an admin reflow:
+
+- **`Withdraw`** — the owner pulls a still-`In_Review` case back to `Draft` to
+  edit and re-submit (or abandon). Approvals collected so far stay in the log
+  but go inert: the next `Submit` opens a fresh round that excludes them. Only
+  valid while `In_Review`; a `Returned` case is already in the owner's hands.
+- **`RevokeApprove`** — a reviewer cancels their own approval *before it becomes
+  decisive*. This window only exists on an `ALL` (multi-sign) stage whose quorum
+  is still outstanding: a `REVOKE_APPROVE` log nets out the earlier `APPROVE`,
+  the stage stays put, and the reviewer may approve again later. `SINGLE` stages
+  advance on the first signature (`ErrRevokeNotAllowed`), and once an `ALL`
+  stage's last approval lands it advances — after which the reviewer is no
+  longer the current-stage approver (`ErrNoPermission`).
 
 ## Permission helpers
 
@@ -139,6 +158,8 @@ engine.CanView(app, tpl, userID)        // owner + reviewers in reached stages
 engine.CanEditForm(app, userID)         // owner-only, while Draft or Returned
 engine.CanReview(app, tpl, userID)      // is operator the current-stage approver?
 engine.CanResubmit(app, userID)         // owner-only, while Returned
+engine.CanWithdraw(app, userID)         // owner-only, while In_Review
+engine.CanRevokeApprove(app, tpl, userID, logs) // reviewer with a pending ALL-stage approval
 ```
 
 `CanView` is a convenience. Coarse-grained roles like "admin sees everything"
@@ -202,13 +223,13 @@ To plug in your own backend, implement the `Store` interface in `store.go`.
 
 ## Authorization boundary
 
-The library does **not** authenticate callers. `Submit`, `Resubmit`, and
-`SaveTemplate` trust the caller to have already verified the requester (the
+The library does **not** authenticate callers. `Submit`, `Resubmit`, `Withdraw`,
+and `SaveTemplate` trust the caller to have already verified the requester (the
 typical rule is `requester == app.OwnerID` for submit-side actions, and a
-workflow-admin role for `SaveTemplate`). `Approve` / `Return` / `RejectClose`
-take an `operatorID` and the engine checks it against the resolved approver
-list — that is workflow routing, not identity verification. Wire authentication
-in the layer above.
+workflow-admin role for `SaveTemplate`). `Approve` / `Return` / `RejectClose` /
+`RevokeApprove` take an `operatorID` and the engine checks it against the
+resolved approver list — that is workflow routing, not identity verification.
+Wire authentication in the layer above.
 
 ## Examples
 
